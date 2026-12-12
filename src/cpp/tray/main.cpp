@@ -136,16 +136,243 @@ static bool wait_for_server(const std::string& clean_host, int clean_port, bool 
     return false;
 }
 
+#ifdef _WIN32
+
+// ---------------------------------------------------------------------------
+// Windows service mode (--service)
+//
+// The MSI installer registers LemonadeServer.exe as a Windows service with
+// Start=auto, so the server starts at boot — before any user logs in.  When
+// SCM launches the process, the command line carries --service (from the
+// ServiceInstall table's Arguments column); wWinMain branches to
+// run_as_windows_service() and the embedded server runs without the tray UI.
+//
+// Shutdown follows the same path as SIGTERM on the Linux systemd service:
+// Server::set_shutdown_requested() makes run() return, and ~Server() unloads
+// models and kills backend child processes.
+// ---------------------------------------------------------------------------
+
+static const wchar_t kServiceName[] = L"LemonadeServer";
+
+static SERVICE_STATUS g_service_status = {};
+static SERVICE_STATUS_HANDLE g_service_status_handle = nullptr;
+static std::atomic<bool> g_service_stop_requested(false);
+static std::atomic<bool> g_server_thread_finished(false);
+static std::atomic<lemon::Server*> g_service_server_instance{nullptr};
+
+static DWORD WINAPI ServiceCtrlHandler(DWORD control, DWORD, LPVOID, LPVOID) {
+    switch (control) {
+    case SERVICE_CONTROL_STOP:
+    case SERVICE_CONTROL_SHUTDOWN:
+        g_service_stop_requested.store(true);
+        g_service_status.dwCurrentState = SERVICE_STOP_PENDING;
+        SetServiceStatus(g_service_status_handle, &g_service_status);
+        return NO_ERROR;
+    case SERVICE_CONTROL_INTERROGATE:
+        return NO_ERROR;
+    default:
+        return ERROR_CALL_NOT_IMPLEMENTED;
+    }
+}
+
+// Shared by the tray and service entry paths: sets up the data directories,
+// loads config.json, applies CLI overrides, and configures logging.
+static std::shared_ptr<lemon::RuntimeConfig> init_server_environment(
+        const lemon::ServerConfig& cli_config) {
+    lemon::utils::set_cache_dir(cli_config.cache_dir);
+    lemon::utils::set_config_dir(cli_config.config_dir);
+    lemon::utils::migrate_legacy_json_files_to_config_dir(cli_config.cache_dir,
+                                                          cli_config.config_dir);
+
+    auto config_json = lemon::ConfigFile::load(cli_config.cache_dir,
+                                               cli_config.config_dir);
+
+    auto runtime_config = std::make_shared<lemon::RuntimeConfig>(config_json);
+    lemon::RuntimeConfig::set_global(runtime_config.get());
+
+    if (cli_config.port != -1) {
+        runtime_config->set_port_override(cli_config.port);
+    }
+    if (!cli_config.host.empty()) {
+        runtime_config->set_host_override(cli_config.host);
+    }
+    if (!cli_config.log_file.empty()) {
+        runtime_config->set_log_file_override(cli_config.log_file);
+    }
+    if (cli_config.log_max_file_size_mb != -1) {
+        runtime_config->set_log_max_file_size_mb_override(cli_config.log_max_file_size_mb);
+    }
+    if (cli_config.log_max_files != -1) {
+        runtime_config->set_log_max_files_override(cli_config.log_max_files);
+    }
+
+    lemon::utils::set_models_dir(runtime_config->models_dir());
+
+    lemon::LogRotationConfig rot_cfg;
+    rot_cfg.file_mode = runtime_config->log_file();
+    rot_cfg.max_file_size_mb = runtime_config->log_max_file_size_mb();
+    rot_cfg.max_files = runtime_config->log_max_files();
+    lemon::configure_application_logging(
+        runtime_config->log_level(), lemon::LoggingMode::embedded_tray_server, rot_cfg);
+
+    return runtime_config;
+}
+
+static void WINAPI ServiceMain(DWORD, LPWSTR*) {
+    g_service_status_handle = RegisterServiceCtrlHandlerExW(
+        kServiceName, ServiceCtrlHandler, nullptr);
+    if (!g_service_status_handle) {
+        return;
+    }
+
+    g_service_status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    g_service_status.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
+    g_service_status.dwCurrentState = SERVICE_START_PENDING;
+    g_service_status.dwWin32ExitCode = NO_ERROR;
+    g_service_status.dwWaitHint = 30000;
+    SetServiceStatus(g_service_status_handle, &g_service_status);
+
+    // The service runs as LocalSystem, whose USERPROFILE points at the hidden
+    // system profile directory.  Default the data directories to the
+    // machine-wide common folder instead, so models and config are not tied
+    // to any user profile.  CLIParser resolves its positional-argument
+    // defaults at construction, so set the globals before parsing; an
+    // explicit positional argument still wins.  HF_HOME keeps the HuggingFace
+    // model cache (models_dir defaults to "auto") in the common folder too.
+    const char* program_data = std::getenv("PROGRAMDATA");
+    if (program_data && program_data[0]) {
+        const std::string common = std::string(program_data) + "\\lemonade";
+        lemon::utils::set_cache_dir(common + "\\cache");
+        lemon::utils::set_config_dir(common + "\\config");
+        lemon::utils::set_environment_variable_utf8("HF_HOME", common + "\\hf");
+    }
+
+    lemon::CLIParser parser;
+    bool service_flag = false;
+    parser.add_flag("--service", service_flag, "Run as a Windows service");
+    int argc;
+    LPWSTR* argvW = CommandLineToArgvW(GetCommandLineW(), &argc);
+    std::vector<std::string> arg_strings(argc);
+    std::vector<char*> argv_ptrs(argc);
+    for (int i = 0; i < argc; ++i) {
+        int len = WideCharToMultiByte(CP_UTF8, 0, argvW[i], -1, nullptr, 0, NULL, NULL);
+        arg_strings[i].resize(len);
+        WideCharToMultiByte(CP_UTF8, 0, argvW[i], -1, &arg_strings[i][0], len, NULL, NULL);
+        if (!arg_strings[i].empty() && arg_strings[i].back() == '\0')
+            arg_strings[i].pop_back();
+        argv_ptrs[i] = &arg_strings[i][0];
+    }
+    LocalFree(argvW);
+
+    parser.parse(argc, argv_ptrs.data());
+    if (!parser.should_continue()) {
+        g_service_status.dwCurrentState = SERVICE_STOPPED;
+        g_service_status.dwWin32ExitCode = ERROR_SERVICE_SPECIFIC_ERROR;
+        g_service_status.dwServiceSpecificExitCode = (DWORD)parser.get_exit_code();
+        g_service_status.dwWaitHint = 0;
+        SetServiceStatus(g_service_status_handle, &g_service_status);
+        return;
+    }
+    auto cli_config = parser.get_config();
+    auto runtime_config = init_server_environment(cli_config);
+
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+
+    std::string cache_dir = cli_config.cache_dir;
+    std::string config_dir = cli_config.config_dir;
+    std::thread server_thread([runtime_config, cache_dir, config_dir]() {
+        try {
+            lemon::Server server(runtime_config, cache_dir, config_dir);
+            g_service_server_instance = &server;
+            server.run();
+        } catch (const std::exception& e) {
+            LOG(ERROR, "Service") << "Server thread failed: " << e.what() << std::endl;
+        }
+        g_service_server_instance = nullptr;
+        g_server_thread_finished.store(true);
+    });
+    server_thread.detach();
+
+    if (!wait_for_server(runtime_config->host(), runtime_config->port(), false, 15)) {
+        LOG(ERROR, "Service") << "Server failed to start within 15 seconds" << std::endl;
+        g_service_status.dwCurrentState = SERVICE_STOPPED;
+        g_service_status.dwWin32ExitCode = ERROR_SERVICE_SPECIFIC_ERROR;
+        g_service_status.dwServiceSpecificExitCode = 1;
+        g_service_status.dwWaitHint = 0;
+        SetServiceStatus(g_service_status_handle, &g_service_status);
+        WSACleanup();
+        return;
+    }
+
+    g_service_status.dwCurrentState = SERVICE_RUNNING;
+    g_service_status.dwCheckPoint = 0;
+    g_service_status.dwWaitHint = 0;
+    SetServiceStatus(g_service_status_handle, &g_service_status);
+
+    while (!g_service_stop_requested.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+
+    // Graceful shutdown: run() returns, ~Server() unloads models and kills
+    // backend child processes (same path as SIGTERM on the systemd service).
+    if (g_service_server_instance) {
+        g_service_server_instance->set_shutdown_requested(true);
+    }
+    while (!g_server_thread_finished.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    WSACleanup();
+    g_service_status.dwCurrentState = SERVICE_STOPPED;
+    g_service_status.dwWin32ExitCode = NO_ERROR;
+    SetServiceStatus(g_service_status_handle, &g_service_status);
+}
+
+static int run_as_windows_service() {
+    SERVICE_TABLE_ENTRYW service_table[] = {
+        {const_cast<LPWSTR>(kServiceName), ServiceMain},
+        {nullptr, nullptr},
+    };
+    if (!StartServiceCtrlDispatcherW(service_table)) {
+        DWORD err = GetLastError();
+        std::cerr << "Failed to connect to the Service Control Manager (error "
+                  << err << "). --service must be started by the SCM." << std::endl;
+        return (int)err;
+    }
+    return 0;
+}
+
+// True when the process was launched by the SCM (command line carries
+// --service from the ServiceInstall table's Arguments column).
+static bool launched_as_service() {
+    int argc;
+    LPWSTR* argvW = CommandLineToArgvW(GetCommandLineW(), &argc);
+    bool found = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::wstring(argvW[i]) == L"--service") {
+            found = true;
+            break;
+        }
+    }
+    LocalFree(argvW);
+    return found;
+}
+
 // ---------------------------------------------------------------------------
 // Windows entry point (SUBSYSTEM:WINDOWS — embedded server)
 // ---------------------------------------------------------------------------
-
-#ifdef _WIN32
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     // Create a job object so that all child processes (llama-server, etc.)
     // are automatically killed when this process exits.
     create_child_process_job();
+
+    // The SCM launched us with --service (ServiceInstall Arguments column):
+    // run as a Windows service instead of the tray app.
+    if (launched_as_service()) {
+        return run_as_windows_service();
+    }
 
     // Single instance check — prevents running alongside lemond
     if (lemon::SingleInstance::IsAnotherInstanceRunning("Router")) {
@@ -187,43 +414,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         return parser.get_exit_code();
     }
     auto cli_config = parser.get_config();
-
-    lemon::utils::set_cache_dir(cli_config.cache_dir);
-    lemon::utils::set_config_dir(cli_config.config_dir);
-    lemon::utils::migrate_legacy_json_files_to_config_dir(cli_config.cache_dir,
-                                                          cli_config.config_dir);
-
-    auto config_json = lemon::ConfigFile::load(cli_config.cache_dir,
-                                               cli_config.config_dir);
-
-    auto runtime_config = std::make_shared<lemon::RuntimeConfig>(config_json);
-    lemon::RuntimeConfig::set_global(runtime_config.get());
-
-    if (cli_config.port != -1) {
-        runtime_config->set_port_override(cli_config.port);
-    }
-    if (!cli_config.host.empty()) {
-        runtime_config->set_host_override(cli_config.host);
-    }
-    if (!cli_config.log_file.empty()) {
-        runtime_config->set_log_file_override(cli_config.log_file);
-    }
-    if (cli_config.log_max_file_size_mb != -1) {
-        runtime_config->set_log_max_file_size_mb_override(cli_config.log_max_file_size_mb);
-    }
-    if (cli_config.log_max_files != -1) {
-        runtime_config->set_log_max_files_override(cli_config.log_max_files);
-    }
-
-    lemon::utils::set_models_dir(runtime_config->models_dir());
-
-    // Initialize logging (file + log hub; SUBSYSTEM:WINDOWS has no console)
-    lemon::LogRotationConfig rot_cfg;
-    rot_cfg.file_mode = runtime_config->log_file();
-    rot_cfg.max_file_size_mb = runtime_config->log_max_file_size_mb();
-    rot_cfg.max_files = runtime_config->log_max_files();
-    lemon::configure_application_logging(
-        runtime_config->log_level(), lemon::LoggingMode::embedded_tray_server, rot_cfg);
+    auto runtime_config = init_server_environment(cli_config);
 
     // Initialize Winsock (required by httplib)
     WSADATA wsa;
